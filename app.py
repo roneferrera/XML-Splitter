@@ -5,6 +5,10 @@ import os
 import io
 import xml.etree.ElementTree as ET
 
+# Evita que o ElementTree grave "ns0:" nas tags ao regravar o XML
+ET.register_namespace("", "http://www.portalfiscal.inf.br/nfe")
+ET.register_namespace("ds", "http://www.w3.org/2000/09/xmldsig#")
+
 
 st.set_page_config(
     page_title="Domínio Sistemas | Utilitário XML",
@@ -201,6 +205,15 @@ DESCRICOES_LOTE = {
     "10.000 XMLs": "Para volumes grandes e importações em massa",
 }
 
+CHARS_ASPAS_DUPLAS  = '"\u201c\u201d\u201e'   # " " " "
+CHARS_ASPAS_SIMPLES = "'\u2018\u2019"         # ' ' '
+
+OPCOES_LIMPEZA_PADRAO = {
+    "pipe": True,
+    "aspas_duplas": False,
+    "aspas_simples": False,
+}
+
 
 # ─────────────────────────────────────────────
 # FUNÇÕES GERAIS
@@ -230,21 +243,57 @@ def limpar_nome_zip(nome: str) -> str:
 
 
 # ─────────────────────────────────────────────
-# FUNÇÕES PARA REMOVER PIPE
+# FUNÇÕES DE LIMPEZA (PIPE / ASPAS)
 # ─────────────────────────────────────────────
 
-def normalizar_descricao_produto(texto):
+def normalizar_descricao_produto(texto, opcoes=None):
     """
-    Remove PIPE e espaços duplicados.
+    Remove PIPE e/ou aspas (conforme opções) e espaços duplicados.
     """
+
+    if opcoes is None:
+        opcoes = OPCOES_LIMPEZA_PADRAO
 
     if texto is None:
         return ""
 
-    texto = texto.replace("|", "")
+    remover = set()
+
+    if opcoes.get("pipe"):
+        remover.add("|")
+    if opcoes.get("aspas_duplas"):
+        remover.update(CHARS_ASPAS_DUPLAS)
+    if opcoes.get("aspas_simples"):
+        remover.update(CHARS_ASPAS_SIMPLES)
+
+    texto = texto.translate({ord(c): None for c in remover})
     texto = " ".join(texto.split())
 
     return texto
+
+
+def sufixo_arquivo(opcoes: dict) -> str:
+    partes = []
+
+    if opcoes.get("pipe"):
+        partes.append("pipe")
+    if opcoes.get("aspas_duplas") or opcoes.get("aspas_simples"):
+        partes.append("aspas")
+
+    return "_sem_" + "_".join(partes) if partes else ""
+
+
+def descrever_opcoes(opcoes: dict) -> str:
+    nomes = []
+
+    if opcoes.get("pipe"):
+        nomes.append("PIPE")
+    if opcoes.get("aspas_duplas"):
+        nomes.append("aspas duplas")
+    if opcoes.get("aspas_simples"):
+        nomes.append("aspas simples")
+
+    return ", ".join(nomes) if nomes else "nenhum"
 
 
 def extrair_namespace(root):
@@ -256,9 +305,9 @@ def extrair_namespace(root):
     return namespace
 
 
-def remover_pipe_xml(xml_bytes: bytes, nome_arquivo: str):
+def remover_pipe_xml(xml_bytes: bytes, nome_arquivo: str, opcoes=None):
     """
-    Remove o caractere | da tag xProd.
+    Remove PIPE e/ou aspas da tag xProd, conforme as opções.
     Também remove espaços duplicados automaticamente.
     """
 
@@ -303,7 +352,7 @@ def remover_pipe_xml(xml_bytes: bytes, nome_arquivo: str):
 
             if xprod is not None and xprod.text:
                 descricao_original = xprod.text
-                descricao_corrigida = normalizar_descricao_produto(descricao_original)
+                descricao_corrigida = normalizar_descricao_produto(descricao_original, opcoes)
 
                 if descricao_original != descricao_corrigida:
                     xprod.text = descricao_corrigida
@@ -371,7 +420,7 @@ def gerar_csv_alteracoes(relatorio):
     return texto.encode("utf-8-sig")
 
 
-def processar_zip_removendo_pipe(zip_bytes: bytes):
+def processar_zip_removendo_pipe(zip_bytes: bytes, opcoes=None):
     """
     Recebe um ZIP com XMLs e retorna:
     - ZIP corrigido
@@ -408,7 +457,8 @@ def processar_zip_removendo_pipe(zip_bytes: bytes):
 
                     xml_corrigido, houve_alteracao, alteracoes, erro = remover_pipe_xml(
                         xml_bytes,
-                        os.path.basename(nome_xml)
+                        os.path.basename(nome_xml),
+                        opcoes,
                     )
 
                     arcname = os.path.basename(nome_xml)
@@ -505,11 +555,13 @@ def validar_integridade(zip_original_bytes: bytes, zip_master_bytes: bytes) -> d
     }
 
 
-def gerar_lotes_zip(zip_bytes: bytes, files_per_batch: int, remover_pipe_antes=False):
+def gerar_lotes_zip(zip_bytes: bytes, files_per_batch: int, opcoes=None):
     """
     Divide XMLs em lotes.
-    Se remover_pipe_antes=True, remove PIPE dos XMLs antes de gerar os lotes.
+    Se houver alguma opção de limpeza ativa, aplica antes de gerar os lotes.
     """
+
+    limpar = bool(opcoes) and any(opcoes.values())
 
     xml_files = ler_xmls_do_zip(zip_bytes)
 
@@ -542,10 +594,11 @@ def gerar_lotes_zip(zip_bytes: bytes, files_per_batch: int, remover_pipe_antes=F
                         data = src_zip.read(xml_path)
                         arcname = os.path.basename(xml_path)
 
-                        if remover_pipe_antes:
+                        if limpar:
                             xml_corrigido, houve_alteracao, alteracoes, erro = remover_pipe_xml(
                                 data,
-                                arcname
+                                arcname,
+                                opcoes,
                             )
 
                             data = xml_corrigido
@@ -607,7 +660,7 @@ st.markdown('<div class="section-label">Utilitário de Arquivos</div>', unsafe_a
 st.markdown("## Utilitário de XMLs Fiscais")
 st.markdown(
     "<p style='color:#888888; font-size:0.9rem; margin-top:-10px; margin-bottom:24px;'>"
-    "Remova o caractere PIPE das descrições dos produtos ou divida XMLs em lotes compactados."
+    "Remova PIPE e/ou aspas das descrições dos produtos ou divida XMLs em lotes compactados."
     "</p>",
     unsafe_allow_html=True,
 )
@@ -616,9 +669,10 @@ st.markdown("""
 <div class="tr-info">
   <strong>📌 Como funciona</strong><br>
   &bull; Envie um <strong>.zip</strong> contendo XMLs fiscais<br>
-  &bull; Escolha entre <strong>remover PIPE</strong> ou <strong>dividir XMLs em lotes</strong><br>
-  &bull; A remoção de PIPE atua somente na tag <strong>&lt;xProd&gt;</strong><br>
-  &bull; Ao remover PIPE, os espaços duplicados são corrigidos automaticamente
+  &bull; Escolha entre <strong>remover PIPE/aspas</strong> ou <strong>dividir XMLs em lotes</strong><br>
+  &bull; A limpeza atua somente na tag <strong>&lt;xProd&gt;</strong><br>
+  &bull; Você escolhe quais caracteres remover: <strong>PIPE</strong>, <strong>aspas duplas</strong> e/ou <strong>aspas simples</strong><br>
+  &bull; Ao limpar, os espaços duplicados são corrigidos automaticamente
 </div>
 """, unsafe_allow_html=True)
 
@@ -632,7 +686,7 @@ st.markdown('<div class="section-label">1 — Modo de operação</div>', unsafe_
 modo_operacao = st.radio(
     "Escolha o que deseja fazer",
     [
-        "Remover PIPE dos XMLs",
+        "Remover PIPE/aspas dos XMLs",
         "Dividir XMLs em lotes",
     ],
     horizontal=True,
@@ -668,25 +722,40 @@ if uploaded_file is not None:
 
 
 # ─────────────────────────────────────────────
-# MODO 1 — REMOVER PIPE
+# MODO 1 — REMOVER PIPE / ASPAS
 # ─────────────────────────────────────────────
 
-if modo_operacao == "Remover PIPE dos XMLs":
+if modo_operacao == "Remover PIPE/aspas dos XMLs":
 
     st.markdown(
-        '<div class="section-label" style="margin-top:24px">3 — Remoção de PIPE</div>',
+        '<div class="section-label" style="margin-top:24px">3 — Limpeza das descrições</div>',
         unsafe_allow_html=True,
     )
 
     st.markdown("""
     <div class="tr-info">
       Esta opção gera um novo ZIP com os XMLs corrigidos.<br>
-      São removidos os caracteres <strong>|</strong> apenas da tag <strong>&lt;xProd&gt;</strong>.
+      A limpeza é aplicada apenas na tag <strong>&lt;xProd&gt;</strong>.
     </div>
     """, unsafe_allow_html=True)
 
+    opt_pipe = st.checkbox("Remover PIPE ( | )", value=True, key="m1_pipe")
+    opt_duplas = st.checkbox('Remover aspas duplas ( " " " )', value=False, key="m1_duplas")
+    opt_simples = st.checkbox(
+        "Remover aspas simples ( ' ' ' )",
+        value=False,
+        key="m1_simples",
+        help="Atenção: pode alterar descrições legítimas, como D'AGUA.",
+    )
+
+    opcoes_m1 = {
+        "pipe": opt_pipe,
+        "aspas_duplas": opt_duplas,
+        "aspas_simples": opt_simples,
+    }
+
     st.markdown('<div class="btn-processar">', unsafe_allow_html=True)
-    process_btn_pipe = st.button("⚡ Remover PIPE e gerar ZIP corrigido")
+    process_btn_pipe = st.button("⚡ Remover caracteres selecionados e gerar ZIP corrigido")
     st.markdown('</div>', unsafe_allow_html=True)
 
     if process_btn_pipe:
@@ -698,13 +767,21 @@ if modo_operacao == "Remover PIPE dos XMLs":
             )
             st.stop()
 
+        if not any(opcoes_m1.values()):
+            st.markdown(
+                '<div class="tr-error">⚠️ Selecione ao menos um tipo de caractere para remover.</div>',
+                unsafe_allow_html=True,
+            )
+            st.stop()
+
         file_bytes = uploaded_file.getvalue()
 
         try:
-            resultado = processar_zip_removendo_pipe(file_bytes)
+            resultado = processar_zip_removendo_pipe(file_bytes, opcoes_m1)
 
             st.session_state["pipe_processado"] = True
             st.session_state["pipe_resultado"] = resultado
+            st.session_state["pipe_opcoes"] = dict(opcoes_m1)
 
         except zipfile.BadZipFile:
             st.markdown(
@@ -723,6 +800,7 @@ if modo_operacao == "Remover PIPE dos XMLs":
     if st.session_state.get("pipe_processado"):
 
         resultado = st.session_state["pipe_resultado"]
+        opcoes_aplicadas = st.session_state.get("pipe_opcoes", OPCOES_LIMPEZA_PADRAO)
 
         st.markdown("<br>", unsafe_allow_html=True)
         c1, c2, c3, c4 = st.columns(4)
@@ -740,6 +818,7 @@ if modo_operacao == "Remover PIPE dos XMLs":
             st.markdown(f"""
             <div class="tr-success">
               <strong>✅ Remoção concluída!</strong><br>
+              &bull; Removido: <strong>{descrever_opcoes(opcoes_aplicadas)}</strong><br>
               &bull; <strong>{fmt(resultado["notas_alteradas"])}</strong> nota(s) alterada(s)<br>
               &bull; <strong>{fmt(resultado["itens_alterados"])}</strong> item(ns) alterado(s)<br>
               &bull; Espaços duplicados foram corrigidos automaticamente
@@ -749,7 +828,7 @@ if modo_operacao == "Remover PIPE dos XMLs":
             st.markdown("""
             <div class="tr-success">
               <strong>✅ Processamento concluído!</strong><br>
-              Nenhuma descrição com PIPE foi encontrada nos XMLs.
+              Nenhuma descrição com os caracteres selecionados foi encontrada nos XMLs.
             </div>
             """, unsafe_allow_html=True)
 
@@ -762,7 +841,7 @@ if modo_operacao == "Remover PIPE dos XMLs":
             st.download_button(
                 label="⬇️ Baixar relatório CSV de alterações",
                 data=csv_bytes,
-                file_name="relatorio_remocao_pipe.csv",
+                file_name="relatorio_limpeza_xprod.csv",
                 mime="text/csv",
             )
 
@@ -770,10 +849,12 @@ if modo_operacao == "Remover PIPE dos XMLs":
             with st.expander("⚠️ Ver erros encontrados"):
                 st.dataframe(resultado["erros"], use_container_width=True)
 
+        sufixo_m1 = sufixo_arquivo(opcoes_aplicadas)
+
         st.download_button(
             label="⬇️ Baixar XMLs corrigidos em ZIP",
             data=resultado["zip_corrigido"],
-            file_name="xmls_corrigidos_sem_pipe.zip",
+            file_name=f"xmls_corrigidos{sufixo_m1}.zip",
             mime="application/zip",
         )
 
@@ -863,11 +944,23 @@ if modo_operacao == "Dividir XMLs em lotes":
         unsafe_allow_html=True,
     )
 
-    remover_pipe_antes_dividir = st.checkbox(
-        "Remover PIPE das descrições dos produtos antes de dividir os XMLs",
+    st.markdown("**Limpeza das descrições (tag xProd) antes de dividir:**")
+
+    div_pipe = st.checkbox("Remover PIPE ( | )", value=False, key="m2_pipe")
+    div_duplas = st.checkbox('Remover aspas duplas ( " " " )', value=False, key="m2_duplas")
+    div_simples = st.checkbox(
+        "Remover aspas simples ( ' ' ' )",
         value=False,
-        help="Se marcado, o sistema remove o caractere | da tag xProd antes de gerar os lotes.",
+        key="m2_simples",
+        help="Atenção: pode alterar descrições legítimas, como D'AGUA.",
     )
+
+    opcoes_div = {
+        "pipe": div_pipe,
+        "aspas_duplas": div_duplas,
+        "aspas_simples": div_simples,
+    }
+    remover_pipe_antes_dividir = any(opcoes_div.values())
 
     st.markdown(
         '<div class="section-label" style="margin-top:24px">5 — Processar</div>',
@@ -898,7 +991,7 @@ if modo_operacao == "Dividir XMLs em lotes":
             resultado_divisao = gerar_lotes_zip(
                 zip_bytes=file_bytes,
                 files_per_batch=files_per_batch,
-                remover_pipe_antes=remover_pipe_antes_dividir,
+                opcoes=opcoes_div,
             )
 
             progress_bar.progress(0.80, text="Validando lotes gerados...")
@@ -912,6 +1005,7 @@ if modo_operacao == "Dividir XMLs em lotes":
             st.session_state["opcao_selecionada"] = opcao_selecionada
             st.session_state["files_per_batch"] = files_per_batch
             st.session_state["remover_pipe_antes_dividir"] = remover_pipe_antes_dividir
+            st.session_state["opcoes_div"] = dict(opcoes_div)
             st.session_state["relatorio_pipe_divisao"] = resultado_divisao["relatorio_pipe"]
             st.session_state["erros_pipe_divisao"] = resultado_divisao["erros_pipe"]
             st.session_state["notas_alteradas_divisao"] = resultado_divisao["notas_alteradas"]
@@ -943,6 +1037,7 @@ if modo_operacao == "Dividir XMLs em lotes":
         opcao_selecionada = st.session_state["opcao_selecionada"]
         files_per_batch = st.session_state["files_per_batch"]
         remover_pipe_antes_dividir = st.session_state["remover_pipe_antes_dividir"]
+        opcoes_div_aplicadas = st.session_state.get("opcoes_div", {})
 
         st.markdown("<br>", unsafe_allow_html=True)
 
@@ -1001,7 +1096,17 @@ if modo_operacao == "Dividir XMLs em lotes":
             """, unsafe_allow_html=True)
 
         if remover_pipe_antes_dividir:
-            st.markdown('<div class="section-label">🧹 Remoção de PIPE aplicada</div>', unsafe_allow_html=True)
+            st.markdown(
+                '<div class="section-label">🧹 Limpeza de descrições aplicada</div>',
+                unsafe_allow_html=True,
+            )
+
+            st.markdown(
+                f"<p style='color:#888888; font-size:0.85rem;'>"
+                f"Removido: <strong style='color:#F0F0F0'>{descrever_opcoes(opcoes_div_aplicadas)}</strong>"
+                f"</p>",
+                unsafe_allow_html=True,
+            )
 
             notas_alt = st.session_state["notas_alteradas_divisao"]
             itens_alt = st.session_state["itens_alterados_divisao"]
@@ -1015,21 +1120,21 @@ if modo_operacao == "Dividir XMLs em lotes":
             with pc2:
                 st.metric("Itens alterados", fmt(itens_alt))
             with pc3:
-                st.metric("Erros PIPE", fmt(len(erros_pipe)))
+                st.metric("Erros na limpeza", fmt(len(erros_pipe)))
 
             if relatorio_pipe:
-                with st.expander("📋 Ver relatório de PIPE removido"):
+                with st.expander("📋 Ver relatório de alterações"):
                     st.dataframe(relatorio_pipe, use_container_width=True)
 
                 st.download_button(
-                    label="⬇️ Baixar relatório CSV de PIPE removido",
+                    label="⬇️ Baixar relatório CSV de alterações",
                     data=gerar_csv_alteracoes(relatorio_pipe),
-                    file_name="relatorio_pipe_removido_lotes.csv",
+                    file_name="relatorio_limpeza_xprod_lotes.csv",
                     mime="text/csv",
                 )
 
             if erros_pipe:
-                with st.expander("⚠️ Ver erros na remoção de PIPE"):
+                with st.expander("⚠️ Ver erros na limpeza"):
                     st.dataframe(erros_pipe, use_container_width=True)
 
         with st.expander("📋 Ver detalhamento por lote"):
@@ -1073,7 +1178,8 @@ if modo_operacao == "Dividir XMLs em lotes":
 
         if remover_pipe_antes_dividir:
             extra_pipe_txt = (
-                f"<br>&bull; PIPE removido antes da divisão em "
+                f"<br>&bull; Limpeza aplicada antes da divisão "
+                f"({descrever_opcoes(opcoes_div_aplicadas)}) em "
                 f"<strong>{fmt(st.session_state['notas_alteradas_divisao'])}</strong> nota(s)"
             )
 
@@ -1093,7 +1199,7 @@ if modo_operacao == "Dividir XMLs em lotes":
 
         nome_arquivo = limpar_nome_zip(opcao_selecionada)
 
-        sufixo_pipe = "_sem_pipe" if remover_pipe_antes_dividir else ""
+        sufixo_pipe = sufixo_arquivo(opcoes_div_aplicadas) if remover_pipe_antes_dividir else ""
 
         st.download_button(
             label=f"⬇️ Baixar lotes_xml.zip  ({fmt(total_batches)} lotes de {opcao_selecionada})",
