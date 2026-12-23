@@ -217,6 +217,10 @@ OPCOES_LIMPEZA_PADRAO = {
     "aspas_duplas_codigo": False,
 }
 
+SITUACAO_CORRIGIDO = "Corrigido"
+SITUACAO_SEM_ALTERACAO = "Sem alteração (original)"
+SITUACAO_NAO_INCLUIDO = "Não incluído (erro de leitura)"
+
 
 # ─────────────────────────────────────────────
 # FUNÇÕES GERAIS
@@ -243,6 +247,27 @@ def limpar_nome_zip(nome: str) -> str:
     nome = nome.replace(".", "").replace(" ", "_")
     nome = nome.replace("/", "_").replace("\\", "_")
     return nome
+
+
+def nome_unico(nome: str, usados: set) -> str:
+    """
+    Garante que dois XMLs não fiquem com o mesmo nome no ZIP final
+    (ex.: arquivos com o mesmo nome em subpastas diferentes do ZIP original).
+    Sem isso, ao extrair, um arquivo sobrescreve o outro.
+    """
+
+    if nome not in usados:
+        usados.add(nome)
+        return nome
+
+    base, ext = os.path.splitext(nome)
+    i = 2
+    while f"{base}_{i}{ext}" in usados:
+        i += 1
+
+    novo = f"{base}_{i}{ext}"
+    usados.add(novo)
+    return novo
 
 
 # ─────────────────────────────────────────────
@@ -487,74 +512,96 @@ def gerar_csv_alteracoes(relatorio):
 
 def processar_zip_limpando(zip_bytes: bytes, opcoes=None):
     """
-    Recebe um ZIP com XMLs e retorna:
-    - ZIP corrigido
-    - relatório de alterações
-    - erros/avisos
-    - total_xmls
-    - notas_alteradas
-    - itens_alterados
+    Recebe um ZIP com XMLs e gera um ZIP final com TODOS os XMLs juntos:
+    - os que tiveram alteração, já corrigidos
+    - os que não tiveram alteração, exatamente como vieram (bytes originais)
+
+    Assim o ZIP final substitui o original e pode ser importado de uma vez.
     """
 
     relatorio = []
     erros = []
-    total_xmls = 0
+    arquivos = []
     notas_alteradas = 0
+    notas_sem_alteracao = 0
     itens_alterados = 0
 
-    entrada_buf = io.BytesIO(zip_bytes)
+    nomes_xml = ler_xmls_do_zip(zip_bytes)
+    total_xmls = len(nomes_xml)
+
     saida_buf = io.BytesIO()
+    usados = set()
 
-    with zipfile.ZipFile(entrada_buf, "r") as zip_in:
-        nomes_xml = [
-            n for n in zip_in.namelist()
-            if n.lower().endswith(".xml")
-            and "__MACOSX" not in n
-            and not os.path.basename(n).startswith(".")
-        ]
-
-        total_xmls = len(nomes_xml)
-
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zip_in:
         with zipfile.ZipFile(saida_buf, "w", zipfile.ZIP_DEFLATED) as zip_out:
             for nome_xml in nomes_xml:
+                nome_base = os.path.basename(nome_xml)
+
                 try:
                     xml_bytes = zip_in.read(nome_xml)
-
-                    xml_corrigido, houve_alteracao, alteracoes, erro = limpar_xml(
-                        xml_bytes,
-                        os.path.basename(nome_xml),
-                        opcoes,
-                    )
-
-                    arcname = os.path.basename(nome_xml)
-                    zip_out.writestr(arcname, xml_corrigido)
-
-                    if erro:
-                        erros.append({
-                            "arquivo": nome_xml,
-                            "erro": erro
-                        })
-
-                    if houve_alteracao:
-                        notas_alteradas += 1
-                        itens_alterados += len(alteracoes)
-                        relatorio.extend(alteracoes)
-
                 except Exception as e:
                     erros.append({
                         "arquivo": nome_xml,
-                        "erro": str(e)
+                        "erro": f"Não foi possível ler o arquivo dentro do ZIP: {e}",
+                    })
+                    arquivos.append({
+                        "arquivo": nome_base,
+                        "caminho_original": nome_xml,
+                        "situacao": SITUACAO_NAO_INCLUIDO,
+                        "itens_alterados": 0,
+                    })
+                    continue
+
+                arcname = nome_unico(nome_base, usados)
+
+                if arcname != nome_base:
+                    erros.append({
+                        "arquivo": nome_xml,
+                        "erro": f"Nome repetido no ZIP original; gravado como '{arcname}'",
                     })
 
-    saida_buf.seek(0)
+                xml_final, houve_alteracao, alteracoes, erro = limpar_xml(
+                    xml_bytes,
+                    arcname,
+                    opcoes,
+                )
+
+                zip_out.writestr(arcname, xml_final)
+
+                if erro:
+                    erros.append({
+                        "arquivo": nome_xml,
+                        "erro": erro,
+                    })
+
+                if houve_alteracao:
+                    notas_alteradas += 1
+                    itens_alterados += len(alteracoes)
+                    relatorio.extend(alteracoes)
+                else:
+                    notas_sem_alteracao += 1
+
+                arquivos.append({
+                    "arquivo": arcname,
+                    "caminho_original": nome_xml,
+                    "situacao": SITUACAO_CORRIGIDO if houve_alteracao else SITUACAO_SEM_ALTERACAO,
+                    "itens_alterados": len(alteracoes),
+                })
+
+    zip_final = saida_buf.getvalue()
+    total_no_zip = len(ler_xmls_do_zip(zip_final))
 
     return {
-        "zip_corrigido": saida_buf.getvalue(),
+        "zip_corrigido": zip_final,
         "relatorio": relatorio,
         "erros": erros,
+        "arquivos": arquivos,
         "total_xmls": total_xmls,
+        "total_no_zip": total_no_zip,
         "notas_alteradas": notas_alteradas,
+        "notas_sem_alteracao": notas_sem_alteracao,
         "itens_alterados": itens_alterados,
+        "zip_completo": total_no_zip == total_xmls,
     }
 
 
@@ -737,7 +784,8 @@ st.markdown("""
   &bull; Escolha entre <strong>limpar os XMLs</strong> ou <strong>dividir XMLs em lotes</strong><br>
   &bull; O <strong>PIPE</strong> é removido da descrição (tag <strong>&lt;xProd&gt;</strong>)<br>
   &bull; As <strong>aspas</strong> são removidas do código do produto (tag <strong>&lt;cProd&gt;</strong>)<br>
-  &bull; Ao remover PIPE, os espaços duplicados da descrição são corrigidos automaticamente
+  &bull; Ao remover PIPE, os espaços duplicados da descrição são corrigidos automaticamente<br>
+  &bull; O ZIP final traz <strong>todos os XMLs juntos</strong>: os corrigidos e os que não precisaram de alteração
 </div>
 """, unsafe_allow_html=True)
 
@@ -799,7 +847,8 @@ if modo_operacao == "Limpar XMLs (PIPE / aspas no código)":
 
     st.markdown("""
     <div class="tr-info">
-      Esta opção gera um novo ZIP com os XMLs corrigidos.<br>
+      Esta opção gera um novo ZIP com <strong>todos os XMLs juntos</strong>: os corrigidos e os
+      que não precisaram de alteração (mantidos exatamente como vieram), prontos para importar de uma vez.<br>
       O <strong>PIPE</strong> é removido da descrição (<strong>&lt;xProd&gt;</strong>) e
       as <strong>aspas</strong> são removidas do código do produto (<strong>&lt;cProd&gt;</strong>).
     </div>
@@ -879,21 +928,49 @@ if modo_operacao == "Limpar XMLs (PIPE / aspas no código)":
         c1, c2, c3, c4 = st.columns(4)
 
         with c1:
-            st.metric("XMLs processados", fmt(resultado["total_xmls"]))
+            st.metric("XMLs no ZIP final", fmt(resultado["total_no_zip"]))
         with c2:
-            st.metric("Notas alteradas", fmt(resultado["notas_alteradas"]))
+            st.metric("Corrigidos", fmt(resultado["notas_alteradas"]))
         with c3:
-            st.metric("Itens alterados", fmt(resultado["itens_alterados"]))
+            st.metric("Sem alteração", fmt(resultado["notas_sem_alteracao"]))
         with c4:
-            st.metric("Erros/avisos", fmt(len(resultado["erros"])))
+            st.metric("Itens alterados", fmt(resultado["itens_alterados"]))
+
+        if resultado["zip_completo"]:
+            st.markdown(f"""
+            <div class="integrity-box integrity-ok">
+              <strong>✅ ZIP completo — todos os XMLs estão juntos no arquivo final</strong><br>
+              <span>
+                &bull; XMLs no arquivo original: <strong>{fmt(resultado['total_xmls'])}</strong><br>
+                &bull; XMLs no ZIP final: <strong>{fmt(resultado['total_no_zip'])}</strong><br>
+                &nbsp;&nbsp;&nbsp;&rarr; <strong>{fmt(resultado['notas_alteradas'])}</strong> corrigido(s)
+                + <strong>{fmt(resultado['notas_sem_alteracao'])}</strong> sem alteração (mantidos como vieram)<br>
+                &bull; Nenhum XML ficou de fora
+              </span>
+            </div>
+            """, unsafe_allow_html=True)
+        else:
+            diferenca = resultado["total_no_zip"] - resultado["total_xmls"]
+            st.markdown(f"""
+            <div class="integrity-box integrity-fail">
+              <strong>⚠️ Atenção — o ZIP final não tem a mesma quantidade de XMLs do original</strong><br>
+              <span>
+                &bull; XMLs no arquivo original: <strong>{fmt(resultado['total_xmls'])}</strong><br>
+                &bull; XMLs no ZIP final: <strong>{fmt(resultado['total_no_zip'])}</strong><br>
+                &bull; Diferença: <strong>{diferenca:+d}</strong> — veja os erros e avisos abaixo
+              </span>
+            </div>
+            """, unsafe_allow_html=True)
 
         if resultado["notas_alteradas"] > 0:
             st.markdown(f"""
             <div class="tr-success">
               <strong>✅ Limpeza concluída!</strong><br>
               &bull; Removido: <strong>{descrever_opcoes(opcoes_aplicadas)}</strong><br>
-              &bull; <strong>{fmt(resultado["notas_alteradas"])}</strong> nota(s) alterada(s)<br>
-              &bull; <strong>{fmt(resultado["itens_alterados"])}</strong> item(ns) alterado(s)
+              &bull; <strong>{fmt(resultado["notas_alteradas"])}</strong> nota(s) corrigida(s),
+                     <strong>{fmt(resultado["itens_alterados"])}</strong> item(ns) alterado(s)<br>
+              &bull; <strong>{fmt(resultado["notas_sem_alteracao"])}</strong> nota(s) sem alteração
+                     incluída(s) no mesmo ZIP
             </div>
             """, unsafe_allow_html=True)
         else:
@@ -901,8 +978,12 @@ if modo_operacao == "Limpar XMLs (PIPE / aspas no código)":
             <div class="tr-success">
               <strong>✅ Processamento concluído!</strong><br>
               Nenhum item com os caracteres selecionados foi encontrado nos XMLs.
+              O ZIP final contém todos os XMLs originais, sem alteração.
             </div>
             """, unsafe_allow_html=True)
+
+        with st.expander("📂 Ver arquivos do ZIP final (corrigidos e sem alteração)"):
+            st.dataframe(resultado["arquivos"], use_container_width=True)
 
         if resultado["relatorio"]:
             with st.expander("📋 Ver relatório de alterações"):
@@ -918,13 +999,16 @@ if modo_operacao == "Limpar XMLs (PIPE / aspas no código)":
             )
 
         if resultado["erros"]:
-            with st.expander("⚠️ Ver erros e avisos encontrados"):
+            with st.expander(f"⚠️ Ver erros e avisos encontrados ({fmt(len(resultado['erros']))})"):
                 st.dataframe(resultado["erros"], use_container_width=True)
 
         sufixo_m1 = sufixo_arquivo(opcoes_aplicadas)
 
         st.download_button(
-            label="⬇️ Baixar XMLs corrigidos em ZIP",
+            label=(
+                f"⬇️ Baixar ZIP completo ({fmt(resultado['total_no_zip'])} XMLs: "
+                f"corrigidos + sem alteração)"
+            ),
             data=resultado["zip_corrigido"],
             file_name=f"xmls_corrigidos{sufixo_m1}.zip",
             mime="application/zip",
